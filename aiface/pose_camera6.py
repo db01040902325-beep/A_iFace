@@ -17,6 +17,69 @@ from .head_pose import FixedCameraRig, observation_from_landmarks, MonoCalibrati
 from .pose_camera import MODEL_PATH, _read_calibration, _save_calibration
 
 
+class CSICapture:
+    """Read BGR frames via Ubuntu's libcamera GStreamer plugin, not V4L2.
+
+    The 640x480 capture geometry stays fixed for distance calibration.
+    GI is imported only in CSI mode; USB and offline tests remain independent.
+    """
+    def __init__(self):
+        import numpy as np
+        try:
+            import gi
+            gi.require_version('Gst', '1.0')
+            gi.require_version('GstVideo', '1.0')
+            from gi.repository import Gst, GstVideo
+        except (ImportError, ValueError) as exc:
+            raise RuntimeError('Install Ubuntu GStreamer/GI packages and enable system site packages in the venv') from exc
+        self.np, self.Gst, self.GstVideo = np, Gst, GstVideo
+        Gst.init(None)
+        self.pipeline = Gst.parse_launch(
+            'libcamerasrc ! video/x-raw,format=NV12,width=640,height=480,'
+            'framerate=15/1,colorimetry=bt709 ! videoconvert ! '
+            'video/x-raw,format=BGR ! appsink name=frames max-buffers=1 drop=true sync=false'
+        )
+        self.sink = self.pipeline.get_by_name('frames')
+        self.first_frame = True
+        if self.pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            self.release()
+            raise RuntimeError('Failed to start CSI camera pipeline')
+
+    def isOpened(self):
+        return self.pipeline is not None
+
+    def read(self):
+        Gst = self.Gst
+        sample = self.sink.emit('try-pull-sample', (15 if self.first_frame else 5)*Gst.SECOND)
+        if sample is None:
+            msg = self.pipeline.get_bus().pop_filtered(Gst.MessageType.ERROR)
+            if msg is not None:
+                error, debug = msg.parse_error()
+                raise RuntimeError(f'CSI camera: {error}; {debug}')
+            raise RuntimeError('CSI camera frame timeout')
+        self.first_frame = False
+        info = self.GstVideo.VideoInfo.new_from_caps(sample.get_caps())
+        buffer = sample.get_buffer()
+        meta = self.GstVideo.buffer_get_video_meta(buffer)
+        stride = meta.stride[0] if meta is not None else info.stride[0]
+        offset = meta.offset[0] if meta is not None else info.offset[0]
+        ok, mapped = buffer.map(Gst.MapFlags.READ)
+        if not ok:
+            raise RuntimeError('Cannot map CSI camera frame')
+        try:
+            frame = self.np.ndarray((info.height, info.width, 3),
+                                    dtype=self.np.uint8, buffer=mapped.data,
+                                    offset=offset, strides=(stride, 3, 1)).copy()
+        finally:
+            buffer.unmap(mapped)
+        return True, frame
+
+    def release(self):
+        if self.pipeline is not None:
+            self.pipeline.set_state(self.Gst.State.NULL)
+            self.pipeline = None
+
+
 def _panel(cv2,np,height,controller,plan,status):
     width=510
     panel=np.full((height,width,3),25,dtype=np.uint8)
@@ -62,7 +125,7 @@ def _panel(cv2,np,height,controller,plan,status):
 def preview_pose6(device=0, *, video=None, reference_distance_cm=None,
                   calibration_path='calibration/face.json',
                   desired_distance_cm=45., horizontal_fov_deg=60.,
-                  log_path=None, model_path=MODEL_PATH, headless=False):
+                  log_path=None, model_path=MODEL_PATH, headless=False, csi=False):
     try:
         import cv2
         import numpy as np
@@ -80,7 +143,9 @@ def preview_pose6(device=0, *, video=None, reference_distance_cm=None,
         raise ValueError('Unsupported horizontal FOV')
     if video is not None and not Path(video).is_file():
         raise FileNotFoundError(video)
-    cap=cv2.VideoCapture(device if video is None else str(video))
+    if csi and video is not None:
+        raise ValueError('CSI camera and video input are mutually exclusive')
+    cap=CSICapture() if csi else cv2.VideoCapture(device if video is None else str(video))
     if not cap.isOpened():
         cap.release()
         raise RuntimeError('Cannot open video/webcam')
@@ -227,11 +292,20 @@ if __name__ == '__main__':
     import argparse
     parser=argparse.ArgumentParser(description='A_iFace headless 6R virtual face following (MOTORS OFF)')
     parser.add_argument('--device', type=int, default=0)
-    parser.add_argument('--calibration', type=Path, default=Path('calibration/face.json'))
+    parser.add_argument('--csi', action='store_true', help='Use libcamera CSI input (640x480, 15fps)')
+    parser.add_argument('--preview', action='store_true', help='Open the preview window for calibration')
+    parser.add_argument('--reference-distance-cm', type=float)
+    parser.add_argument('--calibration', type=Path)
+    parser.add_argument('--pose-log6', type=Path)
     parser.add_argument('--desired-distance-cm', type=float, default=45.)
     parser.add_argument('--horizontal-fov-deg', type=float, default=60.)
     parser.add_argument('--video', type=Path)
     args=parser.parse_args()
-    preview_pose6(args.device, video=args.video, calibration_path=args.calibration,
+    if args.reference_distance_cm is not None and not args.preview:
+        parser.error('--reference-distance-cm requires --preview to press C')
+    calibration = args.calibration or Path('calibration/csi-face.json' if args.csi else 'calibration/face.json')
+    preview_pose6(args.device, video=args.video, calibration_path=calibration,
+                  reference_distance_cm=args.reference_distance_cm,
                   desired_distance_cm=args.desired_distance_cm,
-                  horizontal_fov_deg=args.horizontal_fov_deg, headless=True)
+                  horizontal_fov_deg=args.horizontal_fov_deg, headless=not args.preview,
+                  csi=args.csi, log_path=args.pose_log6)
