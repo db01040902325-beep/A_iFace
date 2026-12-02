@@ -62,7 +62,7 @@ def _panel(cv2,np,height,controller,plan,status):
 def preview_pose6(device=0, *, video=None, reference_distance_cm=None,
                   calibration_path='calibration/face.json',
                   desired_distance_cm=45., horizontal_fov_deg=60.,
-                  log_path=None, model_path=MODEL_PATH):
+                  log_path=None, model_path=MODEL_PATH, headless=False):
     try:
         import cv2
         import numpy as np
@@ -101,6 +101,9 @@ def preview_pose6(device=0, *, video=None, reference_distance_cm=None,
     previous_t=time.monotonic()
     first_t=previous_t
     counts=Counter()
+    last_report=0.
+    if headless:
+        print(f'6R headless simulation started; calibration={cal is not None}; MOTORS OFF', flush=True)
     csvfile=None
     writer=None
     if log_path is not None:
@@ -120,6 +123,8 @@ def preview_pose6(device=0, *, video=None, reference_distance_cm=None,
             while True:
                 success,frame=cap.read()
                 if not success:
+                    if headless and video is None:
+                        raise RuntimeError('Camera frame unavailable')
                     break
                 h,w=frame.shape[:2]
                 now=time.monotonic()
@@ -169,7 +174,13 @@ def preview_pose6(device=0, *, video=None, reference_distance_cm=None,
                 if controller.manual_latched:
                     cv2.putText(frame,'MANUAL STOP LATCHED: press R after inspection',
                                 (8,105),cv2.FONT_HERSHEY_SIMPLEX,.45,(0,0,255),2)
-                panel, pose=_panel(cv2,np,h,controller,plan,status)
+                if headless:
+                    pose=forward6(tuple(controller.motion.q))
+                    if now-last_report >= 10.:
+                        print(f'faces={faces} status={status} frames={sum(counts.values())} MOTORS OFF', flush=True)
+                        last_report=now
+                else:
+                    panel, pose=_panel(cv2,np,h,controller,plan,status)
                 if writer is not None:
                     face=plan.face_xyz_m or ('','','')
                     target=plan.target_xyz_m or ('','','')
@@ -182,6 +193,8 @@ def preview_pose6(device=0, *, video=None, reference_distance_cm=None,
                         *face,*target,*pose.position_m,
                         *(degrees(q) for q in controller.motion.q)
                     ])
+                if headless:
+                    continue
                 cv2.imshow('A_iFace 6R FACE FOLLOW - SIMULATION ONLY',
                            np.hstack((frame,panel)))
                 key=cv2.waitKey(1)&0xff
@@ -202,8 +215,23 @@ def preview_pose6(device=0, *, video=None, reference_distance_cm=None,
                     print('6R preview calibration saved:',calibration_path)
     finally:
         cap.release()
-        cv2.destroyAllWindows()
+        if not headless:
+            cv2.destroyAllWindows()
         if csvfile is not None:
             csvfile.close()
     print('6R webcam tracking state counts:',dict(counts))
     print('NO ACTUATORS WERE COMMANDED')
+
+
+if __name__ == '__main__':
+    import argparse
+    parser=argparse.ArgumentParser(description='A_iFace headless 6R virtual face following (MOTORS OFF)')
+    parser.add_argument('--device', type=int, default=0)
+    parser.add_argument('--calibration', type=Path, default=Path('calibration/face.json'))
+    parser.add_argument('--desired-distance-cm', type=float, default=45.)
+    parser.add_argument('--horizontal-fov-deg', type=float, default=60.)
+    parser.add_argument('--video', type=Path)
+    args=parser.parse_args()
+    preview_pose6(args.device, video=args.video, calibration_path=args.calibration,
+                  desired_distance_cm=args.desired_distance_cm,
+                  horizontal_fov_deg=args.horizontal_fov_deg, headless=True)
