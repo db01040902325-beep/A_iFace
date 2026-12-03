@@ -30,14 +30,16 @@ def main():
     try:
         lgpio.gpio_claim_output(h, pin, 0)
         claimed = True
-        lgpio.tx_servo(h, pin, a.pulse_us, 50, 0, 50)
+        lgpio.tx_pulse(h, pin, a.pulse_us, 20000 - a.pulse_us, 0, 50)
         time.sleep(1.2)
         print('Finished finite pulse test; inspect physical movement')
     finally:
         try:
             if claimed:
-                lgpio.tx_servo(h, pin, 0)
-                lgpio.gpio_write(h, pin, 0)
+                try:
+                    lgpio.tx_pulse(h, pin, 0, 0, 0, 0)
+                finally:
+                    lgpio.gpio_write(h, pin, 0)
         finally:
             lgpio.gpiochip_close(h)
         print('PWM disabled; disconnect servo supply before rewiring')
