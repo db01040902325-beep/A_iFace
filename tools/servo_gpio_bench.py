@@ -31,18 +31,22 @@ def main():
         lgpio.gpio_claim_output(h, pin, 0)
         claimed = True
         lgpio.tx_pulse(h, pin, a.pulse_us, 20000 - a.pulse_us, 0, 50)
-        time.sleep(1.2)
+        deadline = time.monotonic() + 3.0
+        while lgpio.tx_busy(h, pin, lgpio.TX_PWM):
+            if time.monotonic() >= deadline:
+                raise RuntimeError('Finite PWM did not finish in time; disconnect servo supply')
+            time.sleep(0.01)
+        lgpio.gpio_write(h, pin, 0)
         print('Finished finite pulse test; inspect physical movement')
     finally:
         try:
             if claimed:
-                try:
-                    lgpio.tx_pulse(h, pin, 0, 0, 0, 0)
-                finally:
-                    lgpio.gpio_write(h, pin, 0)
+                # Freeing a line cancels queued transmissions, including on interruption.
+                # Do not use the zero-period PWM command rejected by Ubuntu lgpio.
+                lgpio.gpio_free(h, pin)
         finally:
             lgpio.gpiochip_close(h)
-        print('PWM disabled; disconnect servo supply before rewiring')
+    print('GPIO released; disconnect servo supply before rewiring')
 
 if __name__ == '__main__':
     main()
