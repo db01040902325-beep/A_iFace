@@ -6,11 +6,14 @@ import argparse
 import json
 import math
 import secrets
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 PINS = (17, 27, 22)
 CENTER = 1500
 STEP_CHOICES = (20, 40, 60, 80, 100)
+ACCEL_CHOICES = (10, 20, 25, 40)
+IDLE_RESET_S = .25
 BURST_CYCLES = 3
 POLL_MS = 80
 
@@ -40,21 +43,48 @@ def slew(previous, goal, step=80):
         raise ValueError('Invalid slew step')
     return previous+max(-step,min(step,goal-previous))
 
+def smooth_step(previous, goal, velocity, step=100, accel=25):
+    """Discrete PWM command profile; velocity is signed us per update, not measured motion."""
+    if step not in STEP_CHOICES or accel not in ACCEL_CHOICES:
+        raise ValueError('Invalid motion profile')
+    error = goal-previous
+    if error == 0:
+        return previous,0
+    sign = 1 if error > 0 else -1
+    if velocity*sign < 0:
+        # Never continue away from a new target. Insert a zero-command step before reversing.
+        return previous,0
+    # Find the largest speed whose discrete braking distance fits the remaining error.
+    def stopping_distance(speed):
+        return sum(range(speed,0,-accel))
+    speed = min(step,abs(velocity)+accel,abs(error))
+    while speed > 0 and stopping_distance(speed) > abs(error):
+        speed -= 1
+    delta = sign*speed
+    return previous+delta,delta
+
 class Controller:
-    def __init__(self, limits, signs, gpio=None, handle=None, step=80):
-        if step not in STEP_CHOICES:
-            raise ValueError('Invalid slew step')
+    def __init__(self, limits, signs, gpio=None, handle=None, step=80, accel=25):
+        if step not in STEP_CHOICES or accel not in ACCEL_CHOICES:
+            raise ValueError('Invalid motion profile')
         self.step = step
+        self.accel = accel
         self.limits, self.signs = limits, signs
         self.gpio, self.handle = gpio, handle
         self.current = [CENTER]*3
         self.goal = [CENTER]*3
+        self.velocity = [0]*3
+        self.last_update = None
         self.armed = False
         self.fault = False
 
     def state(self):
         return dict(armed=self.armed, fault=self.fault, hardware=self.gpio is not None,
-                    current=self.current, goal=self.goal, limits=self.limits, step=self.step)
+                    current=self.current, goal=self.goal, limits=self.limits, step=self.step, accel=self.accel)
+
+    def reset_motion(self):
+        self.velocity = [0]*3
+        self.last_update = None
 
     def move(self,x,y,wrist):
         if not self.armed or self.fault:
@@ -62,7 +92,14 @@ class Controller:
         self.goal = target_pulses(x,y,wrist,self.limits,self.signs)
         if self.gpio is not None and any(self.gpio.tx_busy(self.handle,p,self.gpio.TX_PWM) for p in PINS):
             return self.state()
-        steps = [slew(old,goal,self.step) for old,goal in zip(self.current,self.goal)]
+        now = time.monotonic()
+        if self.last_update is not None and now-self.last_update < .06:
+            return self.state()
+        if self.last_update is None or now-self.last_update > IDLE_RESET_S:
+            self.velocity = [0]*3
+        planned = [smooth_step(old,goal,v,self.step,self.accel)
+                   for old,goal,v in zip(self.current,self.goal,self.velocity)]
+        steps = [p[0] for p in planned]
         try:
             if self.gpio is not None:
                 for p,us in zip(PINS,steps):
@@ -70,9 +107,12 @@ class Controller:
                     if rc < 0:
                         raise RuntimeError("PWM rejected")
             self.current = steps
+            self.velocity = [p[1] for p in planned]
+            self.last_update = now
         except Exception:
             self.armed = False
             self.fault = True
+            self.reset_motion()
             raise
         return self.state()
 
@@ -113,7 +153,7 @@ let x=0,y=0,armed=false,active=null,busy=false,epoch=0,last=null;
 const clamp=v=>Math.max(-1,Math.min(1,v));
 function draw(){const a=300+280*x,b=180-160*y;dot.setAttribute('cx',a);dot.setAttribute('cy',b);ray.setAttribute('x2',a);ray.setAttribute('y2',b);document.querySelector('#xy').textContent=x.toFixed(2)+' / '+y.toFixed(2)}
 function show(s){last=s;armed=s.armed&&!s.fault;
- document.querySelector('#status').textContent=(s.hardware?'실제 출력 시험':'시뮬레이션')+' | '+(s.fault?'오류 — 서버 재시작 필요':armed?'활성화':'정지')+' | '+s.step+' μs/step';
+ document.querySelector('#status').textContent=(s.hardware?'실제 출력 시험':'시뮬레이션')+' | '+(s.fault?'오류 — 서버 재시작 필요':armed?'활성화':'정지')+' | 최대 '+s.step+' μs/step · 가속 '+s.accel;
  document.querySelector('#arm').disabled=armed||s.fault;
  document.querySelector('#stats').innerHTML=s.current.map((v,i)=>'<div><small>'+['1번 상단 Z','2번 중간 X','3번 하단 Z'][i]+'</small><b>'+v+' μs</b><small>목표 '+s.goal[i]+'<br>범위 '+s.limits[i].join('–')+'</small></div>').join('');
 }
@@ -184,9 +224,11 @@ def handler_for(controller, port):
                 if self.path == "/arm":
                     if controller.fault:
                         raise ValueError("Restart after hardware fault")
+                    controller.reset_motion()
                     controller.armed=True
                 elif self.path == "/stop":
                     controller.armed=False
+                    controller.reset_motion()
                 elif self.path == "/move":
                     return self.js(200,controller.move(data["x"],data["y"],data["wrist"]))
                 else:
@@ -219,6 +261,22 @@ def self_test():
                 v=n
             assert v==goal
     assert slew(1500,1510)==1510
+    for cap in STEP_CHOICES:
+        for accel in ACCEL_CHOICES:
+            for goal in (600,1499,1500,1501,2400):
+                pos,vel=1500,0
+                for _ in range(200):
+                    new,v=smooth_step(pos,goal,vel,cap,accel)
+                    assert min(pos,goal)<=new<=max(pos,goal)
+                    assert abs(v)<=cap and abs(v)<=abs(vel)+accel
+                    assert v==new-pos
+                    pos,vel=new,v
+                    if pos==goal:
+                        break
+                assert pos==goal
+    assert smooth_step(1500,2400,0,100,25)==(1525,25)
+    assert smooth_step(1600,600,100,100,25)==(1600,0)
+    assert smooth_step(1600,600,0,100,25)==(1575,-25)
     c=Controller(lim,[1,1,1])
     try:
         c.move(1,1,0)
@@ -227,7 +285,9 @@ def self_test():
     else:
         raise AssertionError("Unarmed move accepted")
     c.armed=True
-    assert c.move(1,1,0)["current"] == [1475,1550,1550]
+    assert c.move(1,1,0)["current"] == [1475,1525,1525]
+    c.reset_motion()
+    assert c.velocity == [0,0,0] and c.last_update is None
     slow=Controller(lim,[1,1,1],step=20)
     slow.armed=True
     assert slow.move(1,1,0)["current"] == [1480,1520,1520]
@@ -248,6 +308,8 @@ def main():
     p.add_argument("--directions",type=int,nargs=3,choices=(-1,1),default=[1,1,1])
     p.add_argument("--step-us",type=int,choices=STEP_CHOICES,default=80,
                    help="Max PWM command increment per accepted update; not actual motor speed")
+    p.add_argument("--accel-us",type=int,choices=ACCEL_CHOICES,default=25,
+                   help="PWM step acceleration/braking increment per accepted update")
     p.add_argument("--enable-output",action="store_true")
     p.add_argument("--self-test",action="store_true")
     a=p.parse_args()
@@ -273,9 +335,9 @@ def main():
             for pin in PINS:
                 gpio.gpio_claim_output(h,pin,0)
                 claimed.append(pin)
-        c=Controller(limits,a.directions,gpio,h,a.step_us)
+        c=Controller(limits,a.directions,gpio,h,a.step_us,a.accel_us)
         with HTTPServer(("127.0.0.1",a.port),handler_for(c,a.port)) as server:
-            print(f"Open http://127.0.0.1:{a.port} | {'BENCH' if a.enable_output else 'DRY RUN'} | {limits} | step={a.step_us} us, request period={POLL_MS} ms",flush=True)
+            print(f"Open http://127.0.0.1:{a.port} | {'BENCH' if a.enable_output else 'DRY RUN'} | {limits} | step={a.step_us} us, accel={a.accel_us} us, request period={POLL_MS} ms",flush=True)
             server.serve_forever()
     except KeyboardInterrupt:
         pass
