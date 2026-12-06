@@ -1,4 +1,4 @@
-"""ZXZ three-axis face-direction preview and opt-in unloaded one-servo test.
+"""ZXZ three-axis face-direction preview and opt-in unloaded multi-servo test.
 
 Motor numbers are physical, top to bottom: 1=local Z, 2=local X, 3=base Z.
 This is a relative directional experiment, not calibrated position IK.
@@ -55,6 +55,18 @@ def bench_pulse(angle, direction, previous, gain=8.):
     return max(previous-10,min(previous+10,goal))
 
 
+def motor_selection(motor, direction, motors, directions, enabled):
+    if motors is not None or directions is not None:
+        if motor is not None or direction is not None or not motors or not directions:
+            raise ValueError('Use --motors and --directions together, or the single-motor options')
+        if len(motors) != len(directions) or len(set(motors)) != len(motors):
+            raise ValueError('Require one direction per unique motor')
+        return dict(zip(motors,directions))
+    if enabled and (motor is None or direction is None):
+        raise ValueError('Hardware output requires explicit motor numbers and directions')
+    return {} if motor is None or direction is None else {motor:direction}
+
+
 def self_test():
     assert direction_targets(.5,.5,0,640,480) == (0,0,0)
     assert direction_targets(.7,.5,0,640,480)[2] < 0
@@ -74,15 +86,27 @@ def self_test():
     assert bench_pulse(2,1,1500,8) == 1510
     assert bench_pulse(6.25,1,1540,8) == 1550
     assert bench_pulse(-6.25,1,1460,8) == 1450
-    print('ZXZ self-test PASS (17 checks; no GPIO)',flush=True)
+    assert motor_selection(3,-1,None,None,True) == {3:-1}
+    assert motor_selection(None,None,[1,2,3],[1,-1,1],True) == {1:1,2:-1,3:1}
+    assert motor_selection(None,None,None,None,False) == {}
+    for bad in ((None,None,[1,1],[1,-1],True),(None,None,[1,2],[1],True),(1,1,[2],[1],True),(None,None,None,None,True)):
+        try:
+            motor_selection(*bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('Invalid selection accepted')
+    print('ZXZ self-test PASS (24 checks; no GPIO)',flush=True)
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--self-test',action='store_true')
     p.add_argument('--horizontal-fov-deg',type=float,default=60.)
-    p.add_argument('--enable-output',action='store_true',help='Manual unloaded one-servo test only')
+    p.add_argument('--enable-output',action='store_true',help='Manual unloaded servo test only')
     p.add_argument('--motor',type=int,choices=PINS)
     p.add_argument('--direction',type=int,choices=(-1,1))
+    p.add_argument('--motors',nargs='+',type=int,choices=PINS)
+    p.add_argument('--directions',nargs='+',type=int,choices=(-1,1),help='One sign per motor, in --motors order')
     p.add_argument('--chip',type=int,default=0)
     p.add_argument('--gain',type=float,default=8.,help='Relative test sensitivity, microseconds per degree (2..8)')
     args=p.parse_args()
@@ -93,8 +117,12 @@ def main():
         p.error('FOV must be 30..110 degrees')
     if not 2 <= args.gain <= 8:
         p.error('Gain must be 2..8')
-    if args.chip < 0 or (args.enable_output and (args.motor is None or args.direction is None)):
-        p.error('Hardware test requires explicit --motor and --direction and a valid chip')
+    if args.chip < 0:
+        p.error('Invalid chip')
+    try:
+        selected=motor_selection(args.motor,args.direction,args.motors,args.directions,args.enable_output)
+    except ValueError as exc:
+        p.error(str(exc))
     import cv2
     import mediapipe as mp
     import numpy as np
@@ -115,26 +143,26 @@ def main():
     start=time.monotonic()
     report=-1.
     last_ms=-1
-    if args.enable_output and input('One servo only; horn and links removed; rated supply and cutoff verified; shaft clear? Type YES: ') != 'YES':
+    if args.enable_output and input('Selected servos unloaded; all horns and links removed; rated supply, wiring and cutoff verified; shafts clear? Type YES: ') != 'YES':
         print('Cancelled; no GPIO output',flush=True)
         return
     cap=CSICapture()
     h=None
-    pin=None
-    claimed=False
-    previous=1500
-    bursts=0
-    last_tx_result=None
+    claimed=[]
+    previous={m:1500 for m in selected}
+    bursts={m:0 for m in selected}
+    last_tx_result={m:None for m in selected}
     mode='BENCH' if args.enable_output else 'DRY_RUN'
     print(f'ZXZ {mode}: fixed camera; first five valid frames set reference',flush=True)
     try:
         if args.enable_output:
             import lgpio
-            pin=PINS[args.motor]
             h=lgpio.gpiochip_open(args.chip)
-            lgpio.gpio_claim_output(h,pin,0)
-            claimed=True
-            print(f'GPIO_READY chip={args.chip} BCM={pin} motor={args.motor} gain={args.gain} us/deg',flush=True)
+            for m in selected:
+                pin=PINS[m]
+                lgpio.gpio_claim_output(h,pin,0)
+                claimed.append(pin)
+            print(f'GPIO_READY chip={args.chip} motors={selected} BCM={claimed} gain={args.gain} us/deg',flush=True)
         with vision.FaceLandmarker.create_from_options(options) as detector:
             while True:
                 ok,frame=cap.read()
@@ -173,21 +201,24 @@ def main():
                         status='HOLD_INVALID'
                 if status not in ('TRACK_ZXZ_DRY','HOLD_REACQUIRING'):
                     streak=0
-                pulse=None
+                pulse={}
                 if target is not None and h is not None:
                     status='TRACK_ZXZ_BENCH'
-                    if not lgpio.tx_busy(h,pin,lgpio.TX_PWM):
-                        pulse=bench_pulse(target[args.motor-1],args.direction,previous,args.gain)
-                        last_tx_result=lgpio.tx_pulse(h,pin,pulse,20000-pulse,0,10)
-                        if last_tx_result < 0:
-                            raise RuntimeError(f'GPIO PWM rejected: {last_tx_result}')
-                        bursts+=1
-                        previous=pulse
+                    if not any(lgpio.tx_busy(h,pin,lgpio.TX_PWM) for pin in claimed):
+                        for m,sign in selected.items():
+                            us=bench_pulse(target[m-1],sign,previous[m],args.gain)
+                            result_code=lgpio.tx_pulse(h,PINS[m],us,20000-us,0,10)
+                            if result_code < 0:
+                                raise RuntimeError(f'GPIO PWM rejected for motor {m}: {result_code}')
+                            last_tx_result[m]=result_code
+                            bursts[m]+=1
+                            previous[m]=us
+                            pulse[m]=us
                 # Invalid/lost face: no new bursts; pending burst lasts nominally 200ms.
                 if now-report>=1:
                     t=None if target is None else tuple(round(v,1) for v in target)
                     d=None if distance is None else round(distance*100,1)
-                    out='MOTORS_OFF' if h is None else f'motor={args.motor} last_command_us={previous} new_burst_us={pulse} bursts={bursts} tx_result={last_tx_result}'
+                    out='MOTORS_OFF' if h is None else f'last_command_us={previous} new_burst_us={pulse} bursts={bursts} tx_result={last_tx_result}'
                     print(f'faces={faces} {status} distance_cm={d} motor_1Z_2X_3Z_deg={t} mode={mode} {out}',flush=True)
                     report=now
     except KeyboardInterrupt:
@@ -196,8 +227,11 @@ def main():
         try:
             if h is not None:
                 try:
-                    if claimed:
-                        lgpio.gpio_free(h,pin)
+                    for pin in claimed:
+                        try:
+                            lgpio.gpio_free(h,pin)
+                        except Exception as exc:
+                            print(f'GPIO release warning for {pin}: {exc}; switch servo power OFF',flush=True)
                 finally:
                     lgpio.gpiochip_close(h)
         finally:
