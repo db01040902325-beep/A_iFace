@@ -112,9 +112,56 @@ def self_test():
         raise AssertionError('Unsupported span accepted')
     print('ZXZ self-test PASS (41 checks; no GPIO)',flush=True)
 
+def preview_frame(cv2, np, frame, obs, status, faces, distance, target,
+                  selected, previous, mode, span, gain, fps):
+    """Display camera observations and command values, never measured servo angles."""
+    img = frame.copy()
+    height,width = img.shape[:2]
+    tracking = status.startswith('TRACK_')
+    color = (85,220,130) if tracking else (0,190,255)
+    cv2.drawMarker(img,(width//2,height//2),(210,210,210),cv2.MARKER_CROSS,24,1)
+    if obs is not None:
+        x,y = round(obs.cx*width),round(obs.cy*height)
+        cv2.line(img,(width//2,height//2),(x,y),color,2)
+        cv2.circle(img,(x,y),8,color,2)
+        cv2.circle(img,(x,y),3,color,-1)
+        cv2.putText(img,'FACE',(max(5,x-22),max(20,y-15)),cv2.FONT_HERSHEY_SIMPLEX,.45,color,1,cv2.LINE_AA)
+    panel=np.full((height,350,3),(29,25,21),dtype=np.uint8)
+    def label(text,x,y,scale=.48,col=(225,225,225),thick=1):
+        cv2.putText(panel,text,(x,y),cv2.FONT_HERSHEY_SIMPLEX,scale,col,thick,cv2.LINE_AA)
+    label('A_iFace | ZXZ FACE FOLLOW',12,29,.63,(255,235,190),1)
+    label('MOTORS OFF / DRY RUN' if mode=='DRY_RUN' else 'UNLOADED PWM BENCH',12,57,.55,color)
+    label(status,12,83,.48,color)
+    label(f'Faces: {faces}   FPS: {fps:.1f}',12,110)
+    label('Distance: --' if distance is None else f'Distance: {distance*100:.1f} cm (est.)',12,135)
+    label('Head yaw: --' if obs is None else f'Head yaw: {obs.yaw_deg:+.1f} deg',12,159)
+    for i,name in enumerate(('M1 TOP Z','M2 MID X','M3 BASE Z')):
+        m=i+1
+        y=193+i*74
+        angle=None if target is None else target[i]
+        label(name,12,y,.53)
+        label('--' if angle is None else f'{angle:+.1f} deg target',148,y,.48)
+        cv2.line(panel,(16,y+15),(334,y+15),(75,75,75),4)
+        cv2.line(panel,(175,y+7),(175,y+23),(140,140,140),1)
+        if angle is not None:
+            end=175+round(155*max(-1,min(1,angle/LIMIT_DEG)))
+            cv2.line(panel,(175,y+15),(end,y+15),color,5)
+        if mode=='BENCH' and m in selected:
+            val=f'Last PWM: {previous[m]} us (command)'
+        elif mode=='DRY_RUN' and angle is not None:
+            us=1500+max(-span,min(span,round(gain*angle)))
+            val=f'PWM goal: {us} us (virtual + sign)'
+        else:
+            val='PWM: not sent'
+        label(val,12,y+40,.43,(175,180,190))
+    label('Q / ESC: exit | no angle feedback',12,height-17,.43)
+    return np.hstack((img,panel))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--self-test',action='store_true')
+    p.add_argument('--preview',action='store_true',help='Show camera and motor command GUI')
     p.add_argument('--horizontal-fov-deg',type=float,default=60.)
     p.add_argument('--enable-output',action='store_true',help='Manual unloaded servo test only')
     p.add_argument('--motor',type=int,choices=PINS)
@@ -159,6 +206,8 @@ def main():
     start=time.monotonic()
     report=-1.
     last_ms=-1
+    previous_frame_time=None
+    fps=0.
     if args.enable_output:
         print(f'PWM test range: {1500-args.span_us}..{1500+args.span_us} us; no calibrated joint limits',flush=True)
     if args.enable_output and input('Selected servos unloaded; all horns and links removed; each selected motor verified individually over the requested range if expanded; rated supply, wiring and cutoff verified; shafts clear? Type YES: ') != 'YES':
@@ -173,6 +222,9 @@ def main():
     mode='BENCH' if args.enable_output else 'DRY_RUN'
     print(f'ZXZ {mode}: fixed camera; first five valid frames set reference',flush=True)
     try:
+        if args.preview:
+            cv2.namedWindow('A_iFace ZXZ',cv2.WINDOW_NORMAL)
+            cv2.resizeWindow('A_iFace ZXZ',990,480)
         if args.enable_output:
             import lgpio
             h=lgpio.gpiochip_open(args.chip)
@@ -187,6 +239,10 @@ def main():
                 if not ok:
                     raise RuntimeError('CSI frame unavailable')
                 now=time.monotonic()
+                if previous_frame_time is not None and now>previous_frame_time:
+                    inst=1./(now-previous_frame_time)
+                    fps=inst if fps==0 else .9*fps+.1*inst
+                previous_frame_time=now
                 last_ms=max(last_ms+1,int((now-start)*1000))
                 height,width=frame.shape[:2]
                 rgb=np.ascontiguousarray(cv2.cvtColor(frame,cv2.COLOR_BGR2RGB))
@@ -195,6 +251,7 @@ def main():
                 status='HOLD_MULTIPLE_FACES' if faces>1 else 'HOLD_NO_FACE'
                 target=None
                 distance=None
+                obs=None
                 if faces==1:
                     status='HOLD_INVALID'
                     try:
@@ -239,6 +296,11 @@ def main():
                     out='MOTORS_OFF' if h is None else f'last_command_us={previous} new_burst_us={pulse} bursts={bursts} tx_result={last_tx_result}'
                     print(f'faces={faces} {status} distance_cm={d} motor_1Z_2X_3Z_deg={t} mode={mode} {out}',flush=True)
                     report=now
+                if args.preview:
+                    cv2.imshow('A_iFace ZXZ',preview_frame(cv2,np,frame,obs,status,faces,distance,target,selected,previous,mode,args.span_us,args.gain,fps))
+                    key=cv2.waitKey(1)&0xff
+                    if key in (ord('q'),ord('Q'),27) or cv2.getWindowProperty('A_iFace ZXZ',cv2.WND_PROP_VISIBLE)<1:
+                        break
     except KeyboardInterrupt:
         print('ZXZ stopped; switch external servo output OFF',flush=True)
     finally:
@@ -253,7 +315,11 @@ def main():
                 finally:
                     lgpio.gpiochip_close(h)
         finally:
-            cap.release()
+            try:
+                cap.release()
+            finally:
+                if args.preview:
+                    cv2.destroyAllWindows()
 
 if __name__=='__main__':
     main()
