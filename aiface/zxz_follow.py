@@ -12,6 +12,7 @@ import time
 
 PINS = {1: 17, 2: 27, 3: 22}
 LIMIT_DEG = 25.0
+BENCH_SPANS_US = (50, 100, 150, 200)
 
 def matmul(a, b):
     return tuple(tuple(sum(a[i][k]*b[k][j] for k in range(3))
@@ -47,11 +48,13 @@ def relative_targets(raw, reference):
     return tuple(max(-LIMIT_DEG,min(LIMIT_DEG,(a-b+180)%360-180))
                  for a,b in zip(raw,reference))
 
-def bench_pulse(angle, direction, previous, gain=8.):
+def bench_pulse(angle, direction, previous, gain=8., span_us=50):
     """Bounded relative PWM demo; not calibrated physical degrees."""
-    if direction not in (-1,1) or not isfinite(angle) or not 1450 <= previous <= 1550 or not 2 <= gain <= 8:
+    if (span_us not in BENCH_SPANS_US or direction not in (-1,1)
+            or not isfinite(angle) or not 1500-span_us <= previous <= 1500+span_us
+            or not 2 <= gain <= 8):
         raise ValueError("Invalid bench command")
-    goal = 1500 + max(-50,min(50,round(gain*direction*angle)))
+    goal = 1500 + max(-span_us,min(span_us,round(gain*direction*angle)))
     return max(previous-10,min(previous+10,goal))
 
 
@@ -96,7 +99,18 @@ def self_test():
             pass
         else:
             raise AssertionError('Invalid selection accepted')
-    print('ZXZ self-test PASS (24 checks; no GPIO)',flush=True)
+    for span in BENCH_SPANS_US:
+        assert bench_pulse(100,1,1500+span-5,8,span) == 1500+span
+        assert bench_pulse(-100,1,1500-span+5,8,span) == 1500-span
+        assert bench_pulse(25,1,1500,8,span) == 1510
+        assert bench_pulse(25,-1,1500,8,span) == 1490
+    try:
+        bench_pulse(10,1,1500,8,250)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('Unsupported span accepted')
+    print('ZXZ self-test PASS (41 checks; no GPIO)',flush=True)
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -109,6 +123,8 @@ def main():
     p.add_argument('--directions',nargs='+',type=int,choices=(-1,1),help='One sign per motor, in --motors order')
     p.add_argument('--chip',type=int,default=0)
     p.add_argument('--gain',type=float,default=8.,help='Relative test sensitivity, microseconds per degree (2..8)')
+    p.add_argument('--span-us',type=int,choices=BENCH_SPANS_US,default=50,
+                   help='Unloaded test half-range around 1500 us; verify each motor individually before expanding')
     args=p.parse_args()
     if args.self_test:
         self_test()
@@ -143,7 +159,9 @@ def main():
     start=time.monotonic()
     report=-1.
     last_ms=-1
-    if args.enable_output and input('Selected servos unloaded; all horns and links removed; rated supply, wiring and cutoff verified; shafts clear? Type YES: ') != 'YES':
+    if args.enable_output:
+        print(f'PWM test range: {1500-args.span_us}..{1500+args.span_us} us; no calibrated joint limits',flush=True)
+    if args.enable_output and input('Selected servos unloaded; all horns and links removed; each selected motor verified individually over the requested range if expanded; rated supply, wiring and cutoff verified; shafts clear? Type YES: ') != 'YES':
         print('Cancelled; no GPIO output',flush=True)
         return
     cap=CSICapture()
@@ -162,7 +180,7 @@ def main():
                 pin=PINS[m]
                 lgpio.gpio_claim_output(h,pin,0)
                 claimed.append(pin)
-            print(f'GPIO_READY chip={args.chip} motors={selected} BCM={claimed} gain={args.gain} us/deg',flush=True)
+            print(f'GPIO_READY chip={args.chip} motors={selected} BCM={claimed} gain={args.gain} us/deg span={args.span_us} us',flush=True)
         with vision.FaceLandmarker.create_from_options(options) as detector:
             while True:
                 ok,frame=cap.read()
@@ -206,7 +224,7 @@ def main():
                     status='TRACK_ZXZ_BENCH'
                     if not any(lgpio.tx_busy(h,pin,lgpio.TX_PWM) for pin in claimed):
                         for m,sign in selected.items():
-                            us=bench_pulse(target[m-1],sign,previous[m],args.gain)
+                            us=bench_pulse(target[m-1],sign,previous[m],args.gain,args.span_us)
                             result_code=lgpio.tx_pulse(h,PINS[m],us,20000-us,0,10)
                             if result_code < 0:
                                 raise RuntimeError(f'GPIO PWM rejected for motor {m}: {result_code}')
