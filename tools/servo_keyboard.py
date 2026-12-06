@@ -30,25 +30,27 @@ def next_pulse(previous, key, span, bounds=None):
         raise ValueError('Invalid pulse range')
     if key not in ("a", "d", "c"):
         raise ValueError("Invalid motion key")
-    goal = previous + {"a": -10, "d": 10, "c": 0}[key]
-    if key == "c":
-        goal = previous + max(-10, min(10, 1500-previous))
+    goal = 1500 if key == "c" else previous + {"a": -50, "d": 50}[key]
     return max(low, min(high, goal))
 
 def self_test():
     for span in SPANS:
-        assert next_pulse(1500,"a",span) == 1490
-        assert next_pulse(1500,"d",span) == 1510
+        assert next_pulse(1500,"a",span) == 1450
+        assert next_pulse(1500,"d",span) == 1550
         assert next_pulse(1500-span,"a",span) == 1500-span
         assert next_pulse(1500+span,"d",span) == 1500+span
-        assert next_pulse(1500+span,"c",span) == 1500+span-10
-        assert next_pulse(1500-span,"c",span) == 1500-span+10
+        assert next_pulse(1500+span,"c",span) == 1500
+        assert next_pulse(1500-span,"c",span) == 1500
         assert next_pulse(1500,"c",span) == 1500
     assert calibrated_bounds(1000,2000) == (1050,1950)
     assert calibrated_bounds(1100,1900) == (1140,1860)
     assert next_pulse(1860,"d",450,(1140,1860)) == 1860
     assert next_pulse(1140,"a",450,(1140,1860)) == 1140
-    print("Keyboard self-test PASS (67 checks; no GPIO)")
+    assert next_pulse(1930,"d",450) == 1950
+    assert next_pulse(1070,"a",450) == 1050
+    assert next_pulse(1860,"c",450,(1140,1860)) == 1500
+    assert next_pulse(1140,"c",450,(1140,1860)) == 1500
+    print("Keyboard self-test PASS (71 checks; no GPIO)")
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -75,7 +77,7 @@ def main():
         except ValueError as exc:
             p.error(str(exc))
     print(f"PWM ranges by motor: {limits}. One servo at a time.")
-    print("1/2/3: select | a: -10 us | d: +10 us | c: 10 us toward center | q: quit")
+    print("1/2/3: select | a: -50 us | d: +50 us | c: center (1500 us) | q: quit")
     print("Software target starts at 1500 us, not measured shaft position.")
     if a.enable_output and input("All horns/links removed; supply and cutoff verified; shafts clear; expanded ranges individually assessed; stop on buzz/stall? Type YES: ") != "YES":
         return
@@ -107,7 +109,7 @@ def main():
             us = next_pulse(targets[selected],key,a.span_us,limits[selected])
             if h is not None:
                 pin = PINS[selected]
-                result = lgpio.tx_pulse(h,pin,us,20000-us,0,25)
+                result = lgpio.tx_pulse(h,pin,us,20000-us,0,50 if key == "c" else 25)
                 if result < 0:
                     raise RuntimeError(f"PWM rejected: {result}")
                 deadline = time.monotonic()+3
