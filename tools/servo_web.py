@@ -10,6 +10,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 PINS = (17, 27, 22)
 CENTER = 1500
+STEP_CHOICES = (20, 40, 60, 80, 100)
+BURST_CYCLES = 3
+POLL_MS = 80
 
 def calibrated_bounds(lo, hi):
     if not 500 <= lo < CENTER < hi <= 2500:
@@ -32,11 +35,16 @@ def target_pulses(x, y, wrist, limits, signs):
         out.append(round(CENTER+v*(hi-CENTER if v >= 0 else CENTER-lo)))
     return out
 
-def slew(previous, goal):
-    return previous+max(-20,min(20,goal-previous))
+def slew(previous, goal, step=80):
+    if step not in STEP_CHOICES:
+        raise ValueError('Invalid slew step')
+    return previous+max(-step,min(step,goal-previous))
 
 class Controller:
-    def __init__(self, limits, signs, gpio=None, handle=None):
+    def __init__(self, limits, signs, gpio=None, handle=None, step=80):
+        if step not in STEP_CHOICES:
+            raise ValueError('Invalid slew step')
+        self.step = step
         self.limits, self.signs = limits, signs
         self.gpio, self.handle = gpio, handle
         self.current = [CENTER]*3
@@ -46,7 +54,7 @@ class Controller:
 
     def state(self):
         return dict(armed=self.armed, fault=self.fault, hardware=self.gpio is not None,
-                    current=self.current, goal=self.goal, limits=self.limits)
+                    current=self.current, goal=self.goal, limits=self.limits, step=self.step)
 
     def move(self,x,y,wrist):
         if not self.armed or self.fault:
@@ -54,11 +62,11 @@ class Controller:
         self.goal = target_pulses(x,y,wrist,self.limits,self.signs)
         if self.gpio is not None and any(self.gpio.tx_busy(self.handle,p,self.gpio.TX_PWM) for p in PINS):
             return self.state()
-        steps = [slew(old,goal) for old,goal in zip(self.current,self.goal)]
+        steps = [slew(old,goal,self.step) for old,goal in zip(self.current,self.goal)]
         try:
             if self.gpio is not None:
                 for p,us in zip(PINS,steps):
-                    rc=self.gpio.tx_pulse(self.handle,p,us,20000-us,0,5)
+                    rc=self.gpio.tx_pulse(self.handle,p,us,20000-us,0,BURST_CYCLES)
                     if rc < 0:
                         raise RuntimeError("PWM rejected")
             self.current = steps
@@ -105,7 +113,7 @@ let x=0,y=0,armed=false,active=null,busy=false,epoch=0,last=null;
 const clamp=v=>Math.max(-1,Math.min(1,v));
 function draw(){const a=300+280*x,b=180-160*y;dot.setAttribute('cx',a);dot.setAttribute('cy',b);ray.setAttribute('x2',a);ray.setAttribute('y2',b);document.querySelector('#xy').textContent=x.toFixed(2)+' / '+y.toFixed(2)}
 function show(s){last=s;armed=s.armed&&!s.fault;
- document.querySelector('#status').textContent=(s.hardware?'실제 출력 시험':'시뮬레이션')+' | '+(s.fault?'오류 — 서버 재시작 필요':armed?'활성화':'정지');
+ document.querySelector('#status').textContent=(s.hardware?'실제 출력 시험':'시뮬레이션')+' | '+(s.fault?'오류 — 서버 재시작 필요':armed?'활성화':'정지')+' | '+s.step+' μs/step';
  document.querySelector('#arm').disabled=armed||s.fault;
  document.querySelector('#stats').innerHTML=s.current.map((v,i)=>'<div><small>'+['1번 상단 Z','2번 중간 X','3번 하단 Z'][i]+'</small><b>'+v+' μs</b><small>목표 '+s.goal[i]+'<br>범위 '+s.limits[i].join('–')+'</small></div>').join('');
 }
@@ -125,8 +133,8 @@ const center=document.querySelector('#center');center.onpointerdown=e=>{if(begin
 for(const el of [pad,wrist,center]){el.addEventListener('pointerup',release);el.addEventListener('pointercancel',release);el.addEventListener('lostpointercapture',release)}
 window.addEventListener('blur',release);document.addEventListener('visibilitychange',release);
 document.querySelector('#arm').onclick=async()=>{try{release();show(await api('/arm',{}));note.textContent='누른 상태에서만 새로운 명령을 보냅니다.'}catch(e){note.textContent=String(e)}};
-document.querySelector('#stop').onclick=async()=>{release();armed=false;try{show(await api('/stop',{}));note.textContent='새 PWM 출력 정지. 기존 유한 펄스는 최대 약 0.1초 후 종료됩니다.'}catch(e){note.textContent='정지 응답 실패 — 외부 전원을 차단하세요.'}};
-setInterval(send,150);
+document.querySelector('#stop').onclick=async()=>{release();armed=false;try{show(await api('/stop',{}));note.textContent='새 PWM 출력 정지. 기존 유한 펄스는 최대 약 0.06초 후 종료됩니다.'}catch(e){note.textContent='정지 응답 실패 — 외부 전원을 차단하세요.'}};
+setInterval(send,__POLL_MS__);
 fetch('/state',{cache:'no-store'}).then(r=>r.json()).then(show).catch(e=>{note.textContent=String(e)});
 draw();
 </script></body></html>"""
@@ -134,7 +142,7 @@ draw();
 def handler_for(controller, port):
     token = secrets.token_urlsafe(24)
     origin = f"http://127.0.0.1:{port}"
-    page = PAGE.replace("__TOKEN__",token).encode("utf-8")
+    page = PAGE.replace("__TOKEN__",token).replace("__POLL_MS__",str(POLL_MS)).encode("utf-8")
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
             super().setup()
@@ -199,7 +207,17 @@ def self_test():
     assert target_pulses(-1,-1,0,lim,[1,1,-1]) == [1525,1450,1550]
     assert target_pulses(1,0,-1,lim,[1,1,1]) == [1450,1500,1550]
     assert calibrated_bounds(500,2500) == (600,2400)
-    assert slew(1500,2400)==1520 and slew(1500,600)==1480
+    assert slew(1500,2400)==1580 and slew(1500,600)==1420
+    assert slew(1500,2400,20)==1520 and slew(1500,600,100)==1400
+    assert slew(2380,2400,100)==2400 and slew(620,600,100)==600
+    for step in STEP_CHOICES:
+        for goal in (600,1500,2400):
+            v=1500
+            for _ in range(100):
+                n=slew(v,goal,step)
+                assert min(v,goal)<=n<=max(v,goal) and abs(n-v)<=step
+                v=n
+            assert v==goal
     assert slew(1500,1510)==1510
     c=Controller(lim,[1,1,1])
     try:
@@ -209,7 +227,10 @@ def self_test():
     else:
         raise AssertionError("Unarmed move accepted")
     c.armed=True
-    assert c.move(1,1,0)["current"] == [1480,1520,1520]
+    assert c.move(1,1,0)["current"] == [1475,1550,1550]
+    slow=Controller(lim,[1,1,1],step=20)
+    slow.armed=True
+    assert slow.move(1,1,0)["current"] == [1480,1520,1520]
     try:
         c.move(float("nan"),0,0)
     except ValueError:
@@ -225,6 +246,8 @@ def main():
     p.add_argument("--span-us",type=int,choices=range(50,451,50),default=50)
     p.add_argument("--calibrated-us",type=int,nargs=6,metavar="US")
     p.add_argument("--directions",type=int,nargs=3,choices=(-1,1),default=[1,1,1])
+    p.add_argument("--step-us",type=int,choices=STEP_CHOICES,default=80,
+                   help="Max PWM command increment per accepted update; not actual motor speed")
     p.add_argument("--enable-output",action="store_true")
     p.add_argument("--self-test",action="store_true")
     a=p.parse_args()
@@ -250,9 +273,9 @@ def main():
             for pin in PINS:
                 gpio.gpio_claim_output(h,pin,0)
                 claimed.append(pin)
-        c=Controller(limits,a.directions,gpio,h)
+        c=Controller(limits,a.directions,gpio,h,a.step_us)
         with HTTPServer(("127.0.0.1",a.port),handler_for(c,a.port)) as server:
-            print(f"Open http://127.0.0.1:{a.port} | {'BENCH' if a.enable_output else 'DRY RUN'} | {limits}",flush=True)
+            print(f"Open http://127.0.0.1:{a.port} | {'BENCH' if a.enable_output else 'DRY RUN'} | {limits} | step={a.step_us} us, request period={POLL_MS} ms",flush=True)
             server.serve_forever()
     except KeyboardInterrupt:
         pass
