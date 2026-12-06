@@ -47,11 +47,11 @@ def relative_targets(raw, reference):
     return tuple(max(-LIMIT_DEG,min(LIMIT_DEG,(a-b+180)%360-180))
                  for a,b in zip(raw,reference))
 
-def bench_pulse(angle, direction, previous):
+def bench_pulse(angle, direction, previous, gain=8.):
     """Bounded relative PWM demo; not calibrated physical degrees."""
-    if direction not in (-1,1) or not isfinite(angle) or not 1450 <= previous <= 1550:
+    if direction not in (-1,1) or not isfinite(angle) or not 1450 <= previous <= 1550 or not 2 <= gain <= 8:
         raise ValueError("Invalid bench command")
-    goal = 1500 + max(-50,min(50,round(2*direction*angle)))
+    goal = 1500 + max(-50,min(50,round(gain*direction*angle)))
     return max(previous-10,min(previous+10,goal))
 
 
@@ -70,7 +70,11 @@ def self_test():
     assert bench_pulse(25,-1,1500) == 1490
     assert bench_pulse(100,1,1550) == 1550
     assert bench_pulse(-100,1,1450) == 1450
-    print('ZXZ self-test PASS (13 checks; no GPIO)',flush=True)
+    assert bench_pulse(2,1,1500,2) == 1504
+    assert bench_pulse(2,1,1500,8) == 1510
+    assert bench_pulse(6.25,1,1540,8) == 1550
+    assert bench_pulse(-6.25,1,1460,8) == 1450
+    print('ZXZ self-test PASS (17 checks; no GPIO)',flush=True)
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -80,12 +84,15 @@ def main():
     p.add_argument('--motor',type=int,choices=PINS)
     p.add_argument('--direction',type=int,choices=(-1,1))
     p.add_argument('--chip',type=int,default=0)
+    p.add_argument('--gain',type=float,default=8.,help='Relative test sensitivity, microseconds per degree (2..8)')
     args=p.parse_args()
     if args.self_test:
         self_test()
         return
     if not 30 <= args.horizontal_fov_deg <= 110:
         p.error('FOV must be 30..110 degrees')
+    if not 2 <= args.gain <= 8:
+        p.error('Gain must be 2..8')
     if args.chip < 0 or (args.enable_output and (args.motor is None or args.direction is None)):
         p.error('Hardware test requires explicit --motor and --direction and a valid chip')
     import cv2
@@ -116,6 +123,8 @@ def main():
     pin=None
     claimed=False
     previous=1500
+    bursts=0
+    last_tx_result=None
     mode='BENCH' if args.enable_output else 'DRY_RUN'
     print(f'ZXZ {mode}: fixed camera; first five valid frames set reference',flush=True)
     try:
@@ -125,6 +134,7 @@ def main():
             h=lgpio.gpiochip_open(args.chip)
             lgpio.gpio_claim_output(h,pin,0)
             claimed=True
+            print(f'GPIO_READY chip={args.chip} BCM={pin} motor={args.motor} gain={args.gain} us/deg',flush=True)
         with vision.FaceLandmarker.create_from_options(options) as detector:
             while True:
                 ok,frame=cap.read()
@@ -167,14 +177,17 @@ def main():
                 if target is not None and h is not None:
                     status='TRACK_ZXZ_BENCH'
                     if not lgpio.tx_busy(h,pin,lgpio.TX_PWM):
-                        pulse=bench_pulse(target[args.motor-1],args.direction,previous)
-                        lgpio.tx_pulse(h,pin,pulse,20000-pulse,0,5)
+                        pulse=bench_pulse(target[args.motor-1],args.direction,previous,args.gain)
+                        last_tx_result=lgpio.tx_pulse(h,pin,pulse,20000-pulse,0,10)
+                        if last_tx_result < 0:
+                            raise RuntimeError(f'GPIO PWM rejected: {last_tx_result}')
+                        bursts+=1
                         previous=pulse
-                # Invalid/lost face: no new bursts; pending burst lasts at most 100ms.
+                # Invalid/lost face: no new bursts; pending burst lasts nominally 200ms.
                 if now-report>=1:
                     t=None if target is None else tuple(round(v,1) for v in target)
                     d=None if distance is None else round(distance*100,1)
-                    out='MOTORS_OFF' if h is None else f'motor={args.motor} last_command_us={previous} new_burst_us={pulse}'
+                    out='MOTORS_OFF' if h is None else f'motor={args.motor} last_command_us={previous} new_burst_us={pulse} bursts={bursts} tx_result={last_tx_result}'
                     print(f'faces={faces} {status} distance_cm={d} motor_1Z_2X_3Z_deg={t} mode={mode} {out}',flush=True)
                     report=now
     except KeyboardInterrupt:
