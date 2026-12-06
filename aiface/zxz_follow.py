@@ -158,10 +158,97 @@ def preview_frame(cv2, np, frame, obs, status, faces, distance, target,
     return np.hstack((img,panel))
 
 
+class WebPreview:
+    """Read-only local preview. No Qt windows and no GPIO access from HTTP."""
+    def __init__(self, port):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread, Lock
+        self.lock=Lock()
+        self.frame=None
+        self.stamp=0.
+        owner=self
+        host=f'127.0.0.1:{port}'
+        page="""<!doctype html><html lang="ko"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>A_iFace | Face tracking</title>
+<style>body{margin:0;background:#111827;color:#e5e7eb;font:16px system-ui,sans-serif}
+main{max-width:1100px;margin:auto;padding:24px}img{width:100%;height:auto;display:block;border-radius:10px}
+#status{color:#fbbf24;padding:10px 0}p{color:#a8b4c5}</style>
+<main><h1>A_iFace | 얼굴 추적</h1><div id="status">영상 연결 중</div>
+<img id="frame" alt="실시간 얼굴 추적 영상 및 모터 명령">
+<p>모터 값은 측정값이 아닌 명령값입니다. 종료는 터미널에서 Ctrl+C를 누르세요.</p>
+</main><script>
+const img=document.getElementById('frame'),status=document.getElementById('status');
+let url=null;
+async function refresh(){
+  try{
+    const r=await fetch('/frame.jpg',{cache:'no-store',signal:AbortSignal.timeout(1500)});
+    if(!r.ok)throw Error('no fresh frame');
+    const next=URL.createObjectURL(await r.blob());
+    img.src=next;img.hidden=false;
+    if(url)URL.revokeObjectURL(url);
+    url=next;status.textContent='실시간 영상 연결됨';
+  }catch(e){img.hidden=true;status.textContent='새 영상 없음 — 터미널 확인';}
+  setTimeout(refresh,100);
+}
+refresh();
+</script></html>""".encode('utf-8')
+        class Handler(BaseHTTPRequestHandler):
+            def setup(self):
+                super().setup()
+                self.connection.settimeout(1)
+            def log_message(self,*args):
+                pass
+            def do_GET(self):
+                if self.headers.get('Host')!=host:
+                    self.send_error(403)
+                    return
+                if self.path=='/':
+                    data,kind=page,'text/html; charset=utf-8'
+                elif self.path=='/frame.jpg':
+                    with owner.lock:
+                        data=owner.frame
+                        fresh=time.monotonic()-owner.stamp<1.5
+                    if data is None or not fresh:
+                        self.send_error(503,'No fresh frame')
+                        return
+                    kind='image/jpeg'
+                else:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type',kind)
+                self.send_header('Content-Length',str(len(data)))
+                self.send_header('Cache-Control','no-store')
+                self.send_header('Cross-Origin-Resource-Policy','same-origin')
+                self.send_header('X-Frame-Options','DENY')
+                self.end_headers()
+                self.wfile.write(data)
+        self.server=HTTPServer(('127.0.0.1',port),Handler)
+        self.thread=Thread(target=self.server.serve_forever,kwargs={'poll_interval':.1},daemon=True)
+        self.thread.start()
+        print(f'WEB_PREVIEW: http://{host}',flush=True)
+
+    def publish(self,cv2,image):
+        ok,encoded=cv2.imencode('.jpg',image,[cv2.IMWRITE_JPEG_QUALITY,80])
+        if ok:
+            with self.lock:
+                self.frame=encoded.tobytes()
+                self.stamp=time.monotonic()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--self-test',action='store_true')
-    p.add_argument('--preview',action='store_true',help='Show camera and motor command GUI')
+    gui=p.add_mutually_exclusive_group()
+    gui.add_argument('--preview',action='store_true',help='Show native camera GUI')
+    gui.add_argument('--web-preview',action='store_true',help='Show read-only local browser GUI without Qt')
+    p.add_argument('--web-port',type=int,default=8081)
     p.add_argument('--horizontal-fov-deg',type=float,default=60.)
     p.add_argument('--enable-output',action='store_true',help='Manual unloaded servo test only')
     p.add_argument('--motor',type=int,choices=PINS)
@@ -180,6 +267,8 @@ def main():
         p.error('FOV must be 30..110 degrees')
     if not 2 <= args.gain <= 8:
         p.error('Gain must be 2..8')
+    if not 1024 <= args.web_port <= 65535:
+        p.error('Invalid web port')
     if args.chip < 0:
         p.error('Invalid chip')
     try:
@@ -221,7 +310,11 @@ def main():
     last_tx_result={m:None for m in selected}
     mode='BENCH' if args.enable_output else 'DRY_RUN'
     print(f'ZXZ {mode}: fixed camera; first five valid frames set reference',flush=True)
+    web=None
+    last_web=-1.
     try:
+        if args.web_preview:
+            web=WebPreview(args.web_port)
         if args.preview:
             cv2.namedWindow('A_iFace ZXZ',cv2.WINDOW_NORMAL)
             cv2.resizeWindow('A_iFace ZXZ',990,480)
@@ -233,7 +326,9 @@ def main():
                 lgpio.gpio_claim_output(h,pin,0)
                 claimed.append(pin)
             print(f'GPIO_READY chip={args.chip} motors={selected} BCM={claimed} gain={args.gain} us/deg span={args.span_us} us',flush=True)
+        print('Starting face detector',flush=True)
         with vision.FaceLandmarker.create_from_options(options) as detector:
+            print('Face detector ready',flush=True)
             while True:
                 ok,frame=cap.read()
                 if not ok:
@@ -296,6 +391,9 @@ def main():
                     out='MOTORS_OFF' if h is None else f'last_command_us={previous} new_burst_us={pulse} bursts={bursts} tx_result={last_tx_result}'
                     print(f'faces={faces} {status} distance_cm={d} motor_1Z_2X_3Z_deg={t} mode={mode} {out}',flush=True)
                     report=now
+                if web is not None and now-last_web>=.09:
+                    web.publish(cv2,preview_frame(cv2,np,frame,obs,status,faces,distance,target,selected,previous,mode,args.span_us,args.gain,fps))
+                    last_web=now
                 if args.preview:
                     cv2.imshow('A_iFace ZXZ',preview_frame(cv2,np,frame,obs,status,faces,distance,target,selected,previous,mode,args.span_us,args.gain,fps))
                     key=cv2.waitKey(1)&0xff
@@ -318,8 +416,12 @@ def main():
             try:
                 cap.release()
             finally:
-                if args.preview:
-                    cv2.destroyAllWindows()
+                try:
+                    if web is not None:
+                        web.close()
+                finally:
+                    if args.preview:
+                        cv2.destroyAllWindows()
 
 if __name__=='__main__':
     main()
