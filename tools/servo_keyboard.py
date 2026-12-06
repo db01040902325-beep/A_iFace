@@ -9,12 +9,12 @@ import time
 import tty
 
 PINS = {1: 17, 2: 27, 3: 22}
-SPANS = (50, 100, 150, 200, 250, 300, 350, 400, 450)
+SPANS = tuple(range(50, 901, 50))
 
 def calibrated_bounds(low, high):
     # Inset 5% on each side of the individually measured usable interval.
-    if not 1000 <= low < 1500 < high <= 2000:
-        raise ValueError('Measured endpoints must bracket 1500 within 1000..2000 us')
+    if not 500 <= low < 1500 < high <= 2500:
+        raise ValueError('Measured endpoints must bracket 1500 within 500..2500 us')
     margin = (high-low+19)//20
     lo,hi = low+margin,high-margin
     if not lo <= 1500 <= hi:
@@ -22,21 +22,21 @@ def calibrated_bounds(low, high):
     return lo,hi
 
 
-def next_pulse(previous, key, span, bounds=None):
+def next_pulse(previous, key, span, bounds=None, step=100):
     if span not in SPANS:
         raise ValueError('Invalid span')
     low,high = bounds if bounds is not None else (1500-span,1500+span)
-    if not 1050 <= low <= 1500 <= high <= 1950 or not low <= previous <= high:
+    if step not in (10, 100) or not 600 <= low <= 1500 <= high <= 2400 or not low <= previous <= high:
         raise ValueError('Invalid pulse range')
     if key not in ("a", "d", "c"):
         raise ValueError("Invalid motion key")
-    goal = 1500 if key == "c" else previous + {"a": -50, "d": 50}[key]
+    goal = 1500 if key == "c" else previous + {"a": -step, "d": step}[key]
     return max(low, min(high, goal))
 
 def self_test():
     for span in SPANS:
-        assert next_pulse(1500,"a",span) == 1450
-        assert next_pulse(1500,"d",span) == 1550
+        assert next_pulse(1500,"a",span) == 1500-min(100,span)
+        assert next_pulse(1500,"d",span) == 1500+min(100,span)
         assert next_pulse(1500-span,"a",span) == 1500-span
         assert next_pulse(1500+span,"d",span) == 1500+span
         assert next_pulse(1500+span,"c",span) == 1500
@@ -50,7 +50,12 @@ def self_test():
     assert next_pulse(1070,"a",450) == 1050
     assert next_pulse(1860,"c",450,(1140,1860)) == 1500
     assert next_pulse(1140,"c",450,(1140,1860)) == 1500
-    print("Keyboard self-test PASS (71 checks; no GPIO)")
+    assert calibrated_bounds(500,2500) == (600,2400)
+    assert next_pulse(2300,"d",900) == 2400
+    assert next_pulse(700,"a",900) == 600
+    assert next_pulse(2400,"c",900) == 1500
+    assert next_pulse(1500,"d",900,step=10) == 1510
+    print("Keyboard self-test PASS (139 checks; no GPIO)")
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -58,6 +63,7 @@ def main():
     p.add_argument("--span-us",type=int,choices=SPANS,default=50)
     p.add_argument("--calibrated-us",nargs=6,type=int,metavar="US",
                    help="Measured low/high pairs for motors 1,2,3; trim each by 5 percent per end")
+    p.add_argument("--probe",type=int,choices=PINS,help="Single unloaded motor range assessment; 10 us steps")
     p.add_argument("--enable-output",action="store_true")
     p.add_argument("--self-test",action="store_true")
     a = p.parse_args()
@@ -68,16 +74,23 @@ def main():
         p.error("Invalid GPIO chip")
     if not sys.stdin.isatty():
         p.error("Run in an interactive terminal")
+    if a.probe is not None and a.calibrated_us is not None:
+        p.error("Use probe or calibrated endpoints, not both")
+    if a.enable_output and a.span_us > 450 and a.calibrated_us is None and a.probe is None:
+        p.error("Wide output requires individually verified --calibrated-us endpoints or single motor --probe")
     limits = dict.fromkeys(PINS,(1500-a.span_us,1500+a.span_us))
     if a.calibrated_us is not None:
         try:
             limits = {m:calibrated_bounds(*a.calibrated_us[2*(m-1):2*m]) for m in PINS}
-            if any(not 1050 <= lo <= 1500 <= hi <= 1950 for lo,hi in limits.values()):
+            if any(not 600 <= lo <= 1500 <= hi <= 2400 for lo,hi in limits.values()):
                 raise ValueError("Trimmed range exceeds the bench limits")
         except ValueError as exc:
             p.error(str(exc))
     print(f"PWM ranges by motor: {limits}. One servo at a time.")
-    print("1/2/3: select | a: -50 us | d: +50 us | c: center (1500 us) | q: quit")
+    step = 10 if a.probe is not None else 100
+    print(f"1/2/3: select | a: -{step} us | d: +{step} us | c: center (1500 us) | q: quit")
+    if a.probe is not None:
+        print(f"Probe motor {a.probe} only; stop at first sign of binding, buzzing or no further movement; do not seek hard stops.")
     print("Software target starts at 1500 us, not measured shaft position.")
     if a.enable_output and input("All horns/links removed; supply and cutoff verified; shafts clear; expanded ranges individually assessed; stop on buzz/stall? Type YES: ") != "YES":
         return
@@ -85,13 +98,13 @@ def main():
     claimed = []
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
-    selected = 1
+    selected = a.probe or 1
     targets = dict.fromkeys(PINS,1500)
     try:
         if a.enable_output:
             import lgpio
             h = lgpio.gpiochip_open(a.chip)
-            for pin in PINS.values():
+            for pin in ([PINS[a.probe]] if a.probe is not None else PINS.values()):
                 lgpio.gpio_claim_output(h,pin,0)
                 claimed.append(pin)
         print("BENCH" if h is not None else "DRY_RUN (no GPIO)",flush=True)
@@ -101,12 +114,14 @@ def main():
             if key in ("q","\x04",""):
                 break
             if key in ("1","2","3"):
+                if a.probe is not None and int(key) != a.probe:
+                    continue
                 selected = int(key)
                 print(f"Selected motor {selected}; BCM{PINS[selected]}; target={targets[selected]} us",flush=True)
                 continue
             if key not in ("a","d","c"):
                 continue
-            us = next_pulse(targets[selected],key,a.span_us,limits[selected])
+            us = next_pulse(targets[selected],key,a.span_us,limits[selected],step)
             if h is not None:
                 pin = PINS[selected]
                 result = lgpio.tx_pulse(h,pin,us,20000-us,0,50 if key == "c" else 25)
