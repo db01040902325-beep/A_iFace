@@ -1,7 +1,8 @@
-"""ZXZ three-axis face-direction preview. No GPIO or actuator commands.
+"""ZXZ three-axis face-direction preview and opt-in unloaded one-servo test.
 
 Motor numbers are physical, top to bottom: 1=local Z, 2=local X, 3=base Z.
 This is a relative directional experiment, not calibrated position IK.
+Never run hardware output at boot or with arm links / phone attached.
 Assume base +Z up, +Y toward face, +X image right, fixed level camera.
 """
 import argparse
@@ -46,6 +47,14 @@ def relative_targets(raw, reference):
     return tuple(max(-LIMIT_DEG,min(LIMIT_DEG,(a-b+180)%360-180))
                  for a,b in zip(raw,reference))
 
+def bench_pulse(angle, direction, previous):
+    """Bounded relative PWM demo; not calibrated physical degrees."""
+    if direction not in (-1,1) or not isfinite(angle) or not 1450 <= previous <= 1550:
+        raise ValueError("Invalid bench command")
+    goal = 1500 + max(-50,min(50,round(2*direction*angle)))
+    return max(previous-10,min(previous+10,goal))
+
+
 def self_test():
     assert direction_targets(.5,.5,0,640,480) == (0,0,0)
     assert direction_targets(.7,.5,0,640,480)[2] < 0
@@ -57,18 +66,28 @@ def self_test():
     assert zxz_rotation((0,0,0)) == ((1,0,0),(0,1,0),(0,0,1))
     for a,b in zip(zxz_rotation((0,0,90)),rz(radians(90))):
         assert all(abs(x-y)<1e-9 for x,y in zip(a,b))
-    print('ZXZ self-test PASS (9 checks; no GPIO)',flush=True)
+    assert bench_pulse(25,1,1500) == 1510
+    assert bench_pulse(25,-1,1500) == 1490
+    assert bench_pulse(100,1,1550) == 1550
+    assert bench_pulse(-100,1,1450) == 1450
+    print('ZXZ self-test PASS (13 checks; no GPIO)',flush=True)
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--self-test',action='store_true')
     p.add_argument('--horizontal-fov-deg',type=float,default=60.)
+    p.add_argument('--enable-output',action='store_true',help='Manual unloaded one-servo test only')
+    p.add_argument('--motor',type=int,choices=PINS)
+    p.add_argument('--direction',type=int,choices=(-1,1))
+    p.add_argument('--chip',type=int,default=0)
     args=p.parse_args()
     if args.self_test:
         self_test()
         return
     if not 30 <= args.horizontal_fov_deg <= 110:
         p.error('FOV must be 30..110 degrees')
+    if args.chip < 0 or (args.enable_output and (args.motor is None or args.direction is None)):
+        p.error('Hardware test requires explicit --motor and --direction and a valid chip')
     import cv2
     import mediapipe as mp
     import numpy as np
@@ -89,9 +108,23 @@ def main():
     start=time.monotonic()
     report=-1.
     last_ms=-1
+    if args.enable_output and input('One servo only; horn and links removed; rated supply and cutoff verified; shaft clear? Type YES: ') != 'YES':
+        print('Cancelled; no GPIO output',flush=True)
+        return
     cap=CSICapture()
-    print('ZXZ DRY RUN: face camera fixed; motors OFF; first five valid frames set reference',flush=True)
+    h=None
+    pin=None
+    claimed=False
+    previous=1500
+    mode='BENCH' if args.enable_output else 'DRY_RUN'
+    print(f'ZXZ {mode}: fixed camera; first five valid frames set reference',flush=True)
     try:
+        if args.enable_output:
+            import lgpio
+            pin=PINS[args.motor]
+            h=lgpio.gpiochip_open(args.chip)
+            lgpio.gpio_claim_output(h,pin,0)
+            claimed=True
         with vision.FaceLandmarker.create_from_options(options) as detector:
             while True:
                 ok,frame=cap.read()
@@ -130,15 +163,32 @@ def main():
                         status='HOLD_INVALID'
                 if status not in ('TRACK_ZXZ_DRY','HOLD_REACQUIRING'):
                     streak=0
+                pulse=None
+                if target is not None and h is not None:
+                    status='TRACK_ZXZ_BENCH'
+                    if not lgpio.tx_busy(h,pin,lgpio.TX_PWM):
+                        pulse=bench_pulse(target[args.motor-1],args.direction,previous)
+                        lgpio.tx_pulse(h,pin,pulse,20000-pulse,0,5)
+                        previous=pulse
+                # Invalid/lost face: no new bursts; pending burst lasts at most 100ms.
                 if now-report>=1:
                     t=None if target is None else tuple(round(v,1) for v in target)
                     d=None if distance is None else round(distance*100,1)
-                    print(f'faces={faces} {status} distance_cm={d} motor_1Z_2X_3Z_deg={t} MOTORS_OFF',flush=True)
+                    out='MOTORS_OFF' if h is None else f'motor={args.motor} last_command_us={previous} new_burst_us={pulse}'
+                    print(f'faces={faces} {status} distance_cm={d} motor_1Z_2X_3Z_deg={t} mode={mode} {out}',flush=True)
                     report=now
     except KeyboardInterrupt:
-        print('ZXZ dry run stopped',flush=True)
+        print('ZXZ stopped; switch external servo output OFF',flush=True)
     finally:
-        cap.release()
+        try:
+            if h is not None:
+                try:
+                    if claimed:
+                        lgpio.gpio_free(h,pin)
+                finally:
+                    lgpio.gpiochip_close(h)
+        finally:
+            cap.release()
 
 if __name__=='__main__':
     main()
